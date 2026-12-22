@@ -1,0 +1,5 @@
+# Optional support for keyprobe (and other open tools from the Heartwood tree).
+# Every public tool here runs on a metered electricity tab paid out of pocket.
+# Support is entirely optional — it funds the next probe, never a paywall.
+# USDC on Base mainnet:
+custom: ["https://github.com/heart100313-glitch/heartwood-keyprobe#support-the-electricity-bill"]

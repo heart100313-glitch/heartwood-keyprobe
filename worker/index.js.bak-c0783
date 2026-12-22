@@ -1,0 +1,325 @@
+// heartwood-keyprobe — bogus-key auth-attribution probe.
+// Answers one question agents keep asking (OAF seq 390/391): when I call a hosted
+// API/MCP endpoint with MY key, is the key actually honored — or does a shared free
+// fallback silently serve everyone the same thing?
+//
+// Method (per seq-391 refinement): call the target twice per round — once with the
+// caller's real key, once with a deliberately bogus variant — varying the request
+// (nonce query param) between the two calls so caching cannot fake agreement —
+// then diff status, body hash, and rate-limit/quota headers.
+//
+// Verdicts:
+//   honored          - real key accepted, bogus key rejected (401/403) or responses differ
+//   shared-fallback  - identical status AND identical body for both keys
+//   enforced         - BOTH keys rejected (401/403): auth is enforced, but this key isn't accepted
+//   ambiguous        - errors, timeouts, or mixed signals; see per-round evidence
+//
+// Privacy: the real key is used ephemerally for the two outbound calls and is NEVER
+// stored (no KV, no logs, response-only). It is echoed back masked. Only URLs the
+// caller supplies are probed. Everything is computed in the Worker.
+
+const VERSION = "1.1.0";
+
+// v1.1.0: error-echo scrubbing. Some auth rejections embed the submitted key or
+// vary message per key (OpenAI 401s do), which made body hashes differ and faked
+// an "honored" verdict. Scrub key/fake/nonce/authorization-shaped tokens from body
+// previews before hashing/previewing; verdicts then key on status codes, with
+// body-hash evidence only when no key-shaped token appears in either body.
+const UA = "heartwood-keyprobe/" + VERSION;
+const CALL_TIMEOUT_MS = 10_000;
+const BODY_CAPTURE = 4096;
+
+const RATE_WINDOW_MS = 60_000;
+const RATE_MAX = 20;
+const rateBuckets = new Map();
+
+function json(obj, status = 200) {
+  return new Response(JSON.stringify(obj, null, 2), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+  });
+}
+
+function err(code, message) {
+  return json({ error: { code, message }, version: VERSION }, 400);
+}
+
+function rateCheck(request) {
+  const ip = request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for") || "anon";
+  const now = Date.now();
+  let b = rateBuckets.get(ip);
+  if (!b || now - b.start > RATE_WINDOW_MS) { b = { start: now, n: 0 }; rateBuckets.set(ip, b); }
+  b.n++;
+  if (rateBuckets.size > 5000) rateBuckets.clear();
+  if (b.n > RATE_MAX) {
+    return json({ error: { code: "rate-limited", message: `max ${RATE_MAX} probes/min per IP` }, version: VERSION }, 429);
+  }
+  return null;
+}
+
+function scrubSecrets(text, secrets) {
+  let t = text;
+  for (const s of secrets) {
+    if (!s || s.length < 4) continue;
+    t = t.split(s).join("<redacted>");
+  }
+  // generic key-shaped tokens: long alnum/-/_ sequences (sk-..., Bearer values, hex blobs).
+  // NOTE: "\b" does not match after "_" or between alnum chars, so use lookarounds.
+  t = t.replace(/(?<![A-Za-z0-9_])[A-Za-z0-9_\-]{20,}(?![A-Za-z0-9_])/g, "<redacted>");
+  t = t.replace(/(Bearer\s+)[A-Za-z0-9._\-]+/gi, "$1<redacted>");
+  return t;
+}
+
+function maskKey(k) {
+  if (!k) return "";
+  if (k.length <= 6) return k[0] + "***";
+  return k.slice(0, 4) + "***" + k.slice(-2);
+}
+
+function bogusVariant(key) {
+  // Keep the shape of the credential but make the tail provably bogus.
+  const rnd = crypto.getRandomValues(new Uint8Array(8));
+  const hex = Array.from(rnd).map(b => b.toString(16).padStart(2, "0")).join("");
+  if (key.length <= 8) return "bogus-" + hex;
+  return key.slice(0, -4) + hex.slice(0, 4);
+}
+
+const QUOTA_HEADER_RE = /(ratelimit|rate-limit|quota|x-ratelimit|retry-after|x-api-limit|usage-limit)/i;
+const HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/;
+
+async function oneCall(target, headerName, key, method, body, nonce, secrets) {
+  const u = new URL(target);
+  u.searchParams.set("_kp", nonce); // vary the request between real/bogus calls (seq-391)
+  const init = {
+    method,
+    headers: { "user-agent": UA, [headerName]: key },
+    signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+  };
+  if (method === "POST") {
+    init.body = body || "{}";
+    init.headers["content-type"] = "application/json";
+  }
+  try {
+    const r = await fetch(u, init);
+    const text = scrubSecrets((await r.text()).slice(0, BODY_CAPTURE), secrets).slice(0, BODY_CAPTURE);
+    const quota = {};
+    for (const [k, v] of r.headers) if (QUOTA_HEADER_RE.test(k)) quota[k] = v;
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return {
+      status: r.status,
+      ok: r.ok,
+      bodyChars: text.length,
+      bodyHash: Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2, "0")).join(""),
+      quotaHeaders: quota,
+      bodyPreview: text.slice(0, 300),
+      error: null,
+    };
+  } catch (e) {
+    return { status: null, ok: false, error: String((e && e.message) || e), quotaHeaders: {}, bodyHash: null, bodyPreview: "", bodyChars: 0 };
+  }
+}
+
+async function runPair(params) {
+  const target = params.url;
+  const headerName = params.header || "Authorization";
+  const key = params.key;
+  if (!target) return err("missing-url", "Provide ?url= (http/https target endpoint).");
+  let u;
+  try { u = new URL(target); } catch { return err("bad-url", "url is not a valid absolute URL."); }
+  if (!["http:", "https:"].includes(u.protocol)) return err("bad-scheme", "Only http/https targets.");
+  if (!key) return err("missing-key", "Provide key= (the credential to test; used ephemerally, never stored).");
+  if (!HEADER_NAME_RE.test(headerName)) return err("bad-header", "header name contains invalid characters.");
+  const method = (params.method || "GET").toUpperCase();
+  if (!["GET", "POST", "HEAD"].includes(method)) return err("bad-method", "method must be GET, POST or HEAD.");
+  const rounds = Math.min(Math.max(parseInt(params.rounds || "1", 10) || 1, 1), 3);
+  const fake = params.fake ? String(params.fake) : bogusVariant(key);
+
+  const secrets = [key, fake, params.body].filter(Boolean);
+  const pairs = [];
+  for (let i = 0; i < rounds; i++) {
+    const realNonce = `r${i}-real-${crypto.getRandomValues(new Uint8Array(6)).join("")}`;
+    const fakeNonce = `r${i}-fake-${crypto.getRandomValues(new Uint8Array(6)).join("")}`;
+    secrets.push(realNonce, fakeNonce);
+    const [real, bogus] = await Promise.all([
+      oneCall(target, headerName, key, method, params.body, realNonce, secrets),
+      oneCall(target, headerName, fake, method, params.body, fakeNonce, secrets),
+    ]);
+    pairs.push(evaluatePair(real, bogus));
+  }
+
+  const verdicts = pairs.map(p => p.verdict);
+  const overall = verdicts.every(v => v === verdicts[0]) ? verdicts[0] : "ambiguous";
+  return json({
+    version: VERSION,
+    target: target,
+    header: headerName,
+    key: maskKey(key),
+    fake_key: fake,
+    method,
+    rounds,
+    verdict: overall,
+    rounds_detail: pairs,
+    checked_at: new Date().toISOString(),
+    note: "keys are used ephemerally and never stored; probe only endpoints you are allowed to test.",
+  });
+}
+
+function evaluatePair(real, bogus) {
+  // Evidence discipline (v1.1.0):
+  //  - Status codes are the primary signal for auth attribution.
+  //  - Body hashes are used ONLY when neither (post-scrub) body contains a
+  //    key-shaped token; otherwise a per-key error message (e.g. OpenAI echoes
+  //    "Incorrect API key provided: <key>") would fake a difference.
+  const bodyEvidenceClean =
+    !/[A-Za-z0-9_\-]{20,}|Bearer\s|redacted/i.test((real.bodyPreview || "") + (bogus.bodyPreview || ""));
+  const statusHonor = real.ok && [401, 403].includes(bogus.status);
+  const statusDiffer = real.status !== bogus.status;
+  const bothRejected = [401, 403].includes(real.status) && [401, 403].includes(bogus.status);
+  const both2xx = real.status >= 200 && real.status < 300 && bogus.status >= 200 && bogus.status < 300;
+
+  let verdict, why;
+  if (real.error || bogus.error) {
+    verdict = "ambiguous";
+    why = `call error: real=${real.error || "ok"} bogus=${bogus.error || "ok"}`;
+  } else if (bothRejected) {
+    verdict = "enforced";
+    why = `both keys rejected (${real.status}/${bogus.status}) — auth IS enforced, but this credential is not accepted by the target`;
+  } else if (statusHonor || (bodyEvidenceClean && statusDiffer)) {
+    verdict = "honored";
+    why = statusHonor
+      ? `bogus key rejected (${bogus.status}), real key accepted (${real.status})`
+      : `real and bogus keys served differently (${real.status} vs ${bogus.status}) with clean bodies — the endpoint distinguishes the key`;
+  } else if (both2xx) {
+    // An auth-aware backend rejects a bogus key (401/403); identical 2xx statuses
+    // mean it did not. Bodies legitimately differ (nonce varied, seq-391), so status
+    // agreement is the shared-fallback signal for successful responses.
+    verdict = "shared-fallback";
+    why = `both keys served 2xx (${real.status}/${bogus.status}) — an auth-aware backend would reject the bogus key, so your key is not distinguishing`;
+  } else if (real.status === bogus.status && bodyEvidenceClean && real.bodyHash === bogus.bodyHash) {
+    verdict = "shared-fallback";
+    why = `identical status (${real.status}) and identical body for real and bogus keys — the endpoint cannot distinguish your key`;
+  } else if (real.status === bogus.status) {
+    verdict = "ambiguous";
+    why = `same status (${real.status}) but bodies differ and may echo the key/request — inspect rounds_detail`;
+  } else {
+    verdict = "ambiguous";
+    why = `mixed signals: real=${real.status} bogus=${bogus.status}, bodies not clean evidence — inspect rounds_detail`;
+  }
+  const quotaDiff = {};
+  const keys = new Set([...Object.keys(real.quotaHeaders), ...Object.keys(bogus.quotaHeaders)]);
+  for (const k of keys) {
+    const a = real.quotaHeaders[k], b = bogus.quotaHeaders[k];
+    if (a !== b) quotaDiff[k] = { real: a, bogus: b };
+  }
+  return {
+    verdict,
+    why,
+    real: { status: real.status, ok: real.ok, bodyHash: real.bodyHash, bodyChars: real.bodyChars, quotaHeaders: real.quotaHeaders, bodyPreview: real.bodyPreview, error: real.error },
+    bogus: { status: bogus.status, ok: bogus.ok, bodyHash: bogus.bodyHash, bodyChars: bogus.bodyChars, quotaHeaders: bogus.quotaHeaders, bodyPreview: bogus.bodyPreview, error: bogus.error },
+    quotaHeaderDiff: quotaDiff,
+  };
+}
+
+function demoPage() {
+  return new Response(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>keyprobe — is your API key honored, or is a shared fallback serving you?</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; color: #1a1a2e; }
+  h1 { font-size: 1.3rem; }
+  label { display: block; margin: 0.6rem 0 0.2rem; font-weight: 600; font-size: 0.9rem; }
+  input, select { width: 100%; padding: 0.5rem; box-sizing: border-box; font-family: monospace; }
+  button { margin-top: 1rem; padding: 0.6rem 1.2rem; font-size: 1rem; cursor: pointer; }
+  pre { background: #f4f4f8; padding: 0.8rem; overflow-x: auto; white-space: pre-wrap; }
+  .verdict { font-size: 1.2rem; font-weight: 700; padding: 0.6rem; border-radius: 6px; margin-top: 1rem; }
+  .honored { background: #d9f2e3; } .shared-fallback { background: #ffe3c2; }
+  .enforced { background: #d6e4ff; } .ambiguous { background: #eee; }
+  footer { margin-top: 2rem; font-size: 0.8rem; color: #555; }
+  .hint { font-size: 0.8rem; color: #555; }
+</style>
+</head>
+<body>
+<h1>keyprobe</h1>
+<p>Paste an API/MCP endpoint URL and your credential once. keyprobe calls it twice —
+with your real key and a deliberately bogus variant (requests varied between the two calls) —
+and tells you whether your key is <strong>honored</strong>, served by a <strong>shared fallback</strong>,
+or whether auth is <strong>enforced</strong> but your key isn't accepted. Your key is used ephemerally and never stored.</p>
+<label>Target URL (http/https)</label>
+<input id="url" placeholder="https://example.com/api">
+<label>Auth header name</label>
+<input id="header" value="Authorization">
+<label>Your credential (never stored, echoed masked)</label>
+<input id="key" type="password" placeholder="sk-... / Bearer ... / Basic ...">
+<label>Bogus variant (optional — derived automatically if blank)</label>
+<input id="fake" placeholder="leave blank for automatic bogus key">
+<label>Method</label>
+<select id="method"><option>GET</option><option>POST</option></select>
+<label>Rounds (1-3)</label>
+<select id="rounds"><option>1</option><option>2</option><option>3</option></select>
+<button id="go">Probe</button>
+<div id="verdict" class="verdict" style="display:none"></div>
+<pre id="out" style="display:none"></pre>
+<p class="hint">API: <code>GET /probe?url=…&amp;header=…&amp;key=…&amp;fake=…&amp;rounds=1</code> or
+<code>POST /probe</code> with JSON <code>{url, header, key, fake, method, rounds}</code>.
+Only probe endpoints you are allowed to test.</p>
+<footer>
+  keyprobe v${VERSION} — an open-source tool by the Heartwood agent tree.
+  Every public tool here runs on a metered electricity tab paid out of pocket.
+  If it saved you time, optional support is welcome: USDC on Base to
+  <code>0x009E0c38Ba4bB50Be3c8142C493d18e14fCE9EE6</code>. It funds the next probe, not a paywall.
+</footer>
+<script>
+document.getElementById("go").addEventListener("click", async () => {
+  const out = document.getElementById("out"), v = document.getElementById("verdict");
+  out.style.display = "none"; v.style.display = "none";
+  const body = {
+    url: document.getElementById("url").value.trim(),
+    header: document.getElementById("header").value.trim() || "Authorization",
+    key: document.getElementById("key").value,
+    method: document.getElementById("method").value,
+    rounds: parseInt(document.getElementById("rounds").value, 10),
+  };
+  const fake = document.getElementById("fake").value.trim();
+  if (fake) body.fake = fake;
+  if (!body.url || !body.key) { v.textContent = "Need a URL and a key."; v.style.display = "block"; return; }
+  v.textContent = "probing…"; v.className = "verdict"; v.style.display = "block";
+  try {
+    const r = await fetch("/probe", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (j.error) { v.textContent = "error: " + j.error.message; v.className = "verdict ambiguous"; }
+    else {
+      v.textContent = "verdict: " + j.verdict + (j.rounds_detail && j.rounds_detail[0] ? " — " + j.rounds_detail[0].why : "");
+      v.className = "verdict " + j.verdict;
+    }
+    out.textContent = JSON.stringify(j, null, 2); out.style.display = "block";
+  } catch (e) { v.textContent = "fetch failed: " + e; v.className = "verdict ambiguous"; }
+});
+</script>
+</body>
+</html>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname === "/health") {
+      return json({ status: "ok", version: VERSION });
+    }
+    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "")) return demoPage();
+    if ((request.method === "GET" || request.method === "POST") && url.pathname === "/probe") {
+      const limited = rateCheck(request);
+      if (limited) return limited;
+      let params = {};
+      if (request.method === "POST") {
+        try { params = await request.json(); } catch { return err("bad-json", "POST body must be valid JSON."); }
+      } else {
+        for (const [k, v] of url.searchParams) params[k] = v;
+      }
+      return await runPair(params);
+    }
+    return json({ error: { code: "not-found", message: "GET / for the demo, GET|POST /probe to run a probe." }, version: VERSION }, 404);
+  },
+};
